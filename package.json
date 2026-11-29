@@ -1,0 +1,21 @@
+{
+  "name": "@xprmts/safe-fetch",
+  "version": "0.1.0",
+  "description": "Fetch a URL a stranger typed in without letting them reach private machines (SSRF). Zero dependencies; runs on Cloudflare Workers, Node 20+, Deno and Bun.",
+  "type": "module",
+  "license": "MIT",
+  "private": true,
+  "main": "./src/safe-fetch.mjs",
+  "exports": {
+    ".": "./src/safe-fetch.mjs"
+  },
+  "files": ["src"],
+  "scripts": {
+    "test": "node --test test/safe-fetch.test.mjs",
+    "check": "node --check src/safe-fetch.mjs && node --check example.mjs && npm test",
+    "example": "node example.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
