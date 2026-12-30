@@ -1,15 +1,4 @@
-// safe-fetch: fetch a URL that a stranger typed in, without letting them aim your server at
-// machines they should not reach (SSRF). Zero dependencies. Web-standard APIs only (fetch, URL,
-// AbortController, streams), so the same file runs on Cloudflare Workers, Node 20+, Deno and Bun.
-//
-// The defences, in order:
-//   1. http or https only, no username or password, default port only
-//   2. the host must be a public DNS name: IP addresses are refused in every spelling,
-//      and local, internal and "name that points at the IP inside it" hosts are refused
-//   3. the name must resolve only to public addresses (A and AAAA), checked on every hop
-//   4. redirects are followed by hand and every hop goes back through 1 to 3
-//   5. optional content-type allow list, a byte cap, and one deadline for everything
-
+// URL validation and the HTTP connection resolve independently. Enforce egress policy separately.
 export const defaults = Object.freeze({
   maxRedirects: 3,
   maxBytes: 1.5 * 1024 * 1024,
@@ -18,7 +7,6 @@ export const defaults = Object.freeze({
   dohUrl: "https://cloudflare-dns.com/dns-query",
 });
 
-// ---------------------------------------------------------------------------------------------
 // Errors
 
 const MESSAGES = {
@@ -37,9 +25,7 @@ const MESSAGES = {
 };
 
 export class SafeFetchError extends Error {
-  // code is stable and safe to switch on; reason is a short detail; status is set for http_status.
-  // Nothing from the network or from the typed address is ever put in the message or the reason:
-  // they are fixed words, numbers, or a content type that passed a strict pattern.
+  // Callers branch on code. Keep remote response text out of error messages.
   constructor(code, reason = "", extra = {}) {
     super(code === "bad_option" && extra.need
       ? `The ${reason} option is not valid: ${extra.need}.`
@@ -51,11 +37,9 @@ export class SafeFetchError extends Error {
   }
 }
 
-// ---------------------------------------------------------------------------------------------
 // Names
 
-// Names that never point at a public website, plus the well-known "any name resolves to the
-// IP written inside it" services. Callers add their own with the blockHosts option.
+// Match exact hostnames and subdomains. Callers may add suffixes with blockHosts.
 export const BLOCKED_SUFFIXES = Object.freeze([
   "localhost", "local", "internal", "arpa", "lan", "home", "corp", "intranet", "private", "localdomain",
   "test", "example", "invalid", "onion", "alt",
@@ -66,9 +50,7 @@ const TLD = /^(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59})$/;
 
 const badOption = (name, need) => new SafeFetchError("bad_option", name, { need });
 
-// Turns each blockHosts entry into a bare lower-case punycode name. Accepts " Corp-Tools.io ",
-// "*.corp-tools.io", ".corp-tools.io", "https://corp-tools.io/x", "corp-tools.io:443" and "bücher.de".
-// Throws bad_option for an entry it cannot understand, so a typo can never silently match nothing.
+// Normalize suffixes once and reject malformed entries before a request starts.
 export function normalizeBlockHosts(list) {
   if (list === undefined || list === null) return [];
   if (!Array.isArray(list)) throw badOption("blockHosts", "give a list of site names, such as [\"corp-tools.io\"]");
@@ -113,7 +95,6 @@ export function checkHost(hostname, blockHosts = []) {
   return null;
 }
 
-// Turns what a person typed into a URL we may fetch. "example.com" means https://example.com.
 export function parseUrl(input, { blockHosts = [], maxUrlLength = defaults.maxUrlLength } = {}) {
   let u;
   if (input instanceof URL) {
@@ -136,13 +117,12 @@ export function parseUrl(input, { blockHosts = [], maxUrlLength = defaults.maxUr
   return u;
 }
 
-// ---------------------------------------------------------------------------------------------
 // Addresses
 
 function parseV4(s) {
   const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(s);
   if (!m) return null;
-  // A leading zero ("012") is octal to the operating system and decimal to us: unparseable, so blocked.
+  // Reject ambiguous leading zeros rather than guessing the numeric base.
   if (m.slice(1).some((x) => x.length > 1 && x[0] === "0")) return null;
   const o = m.slice(1).map(Number);
   return o.every((n) => n <= 255) ? o : null;
@@ -196,12 +176,9 @@ export function isBlockedIp(ip) {
   return false;
 }
 
-// ---------------------------------------------------------------------------------------------
 // DNS
 
-// The default resolver: DNS over HTTPS (JSON form), asking for A and AAAA. Returns every address.
-// It asks a public DNS service, so it sees the public view of the name. The connection itself uses
-// your machine's own DNS. On Node, Bun and Deno servers use systemResolver instead.
+// Request both A and AAAA records through the configured DNS-over-HTTPS service.
 export function dohResolver({ dohUrl = defaults.dohUrl, fetch: f = globalThis.fetch } = {}) {
   return async (host, { signal } = {}) => {
     const ask = async (type) => {
@@ -226,16 +203,13 @@ export function dohResolver({ dohUrl = defaults.dohUrl, fetch: f = globalThis.fe
   };
 }
 
-// The resolver to use on Node, Bun and Deno servers: it asks the machine's own DNS, the same view
-// the real connection will use, so a name cannot look public here and private there. It loads
-// node:dns only when called, so the file still loads on Workers (where it is not available).
+// Load node:dns only when the caller opts into system resolution.
 export async function systemResolver(host) {
   const { promises } = await import("node:dns");
   const found = await promises.lookup(host, { all: true });
   return found.map((x) => x.address);
 }
 
-// ---------------------------------------------------------------------------------------------
 // Fetching
 
 // An AbortController that follows an optional parent signal and gives up after ms.
@@ -381,14 +355,7 @@ function readOptions(options) {
   return { maxRedirects, maxBytes, timeoutMs, maxUrlLength, allowed, blockHosts, headers: toHeaders(o.headers), dohUrl, signal: s ?? undefined, resolver: o.resolver, fetch: o.fetch };
 }
 
-// Fetch a URL a stranger gave you. Resolves to
-//   { url, status, headers, redirects, bytes, truncated, text() }
-// or throws a SafeFetchError whose .code says why. Options (all optional, all checked first;
-// a bad value throws bad_option before any lookup or request):
-//   maxRedirects 3 (0 to 20), maxBytes 1.5 MB, timeoutMs 8000 (one deadline for DNS, every hop and
-//   the body; above 2147483647 is cut to that), allowedContentTypes (e.g. ["text/html"], "text/*"
-//   and "*/*" work; default any), blockHosts (extra host suffixes to refuse), headers (Headers,
-//   pairs or object), signal, resolver (host, {signal}) => Promise<string[]>, fetch, dohUrl.
+// One deadline covers resolution, HTTP hops and body reads. DNS checks are scoped to this call.
 export async function safeFetch(input, options) {
   const opt = readOptions(options);
   const { maxRedirects, maxBytes, timeoutMs, blockHosts, allowed } = opt;
@@ -408,7 +375,7 @@ export async function safeFetch(input, options) {
       const host = cur.hostname.replace(/\.$/, "");
       if (!memo.has(host)) {
         memo.set(host, raceAbort(Promise.resolve().then(() => resolve(host, { signal })), signal).catch((e) => {
-          // A resolver that throws, or a DNS service that fails, is a DNS failure. A deadline or a cancel is not.
+          // Preserve timeout and cancellation errors across resolver failures.
           if (e instanceof SafeFetchError || signal.aborted) throw e;
           throw new SafeFetchError("dns_failed", "resolver");
         }).then((ips) => {

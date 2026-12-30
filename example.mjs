@@ -1,21 +1,28 @@
-// Run with: node example.mjs
-// Fetches one real public page, then tries the same machine (127.0.0.1) in many spellings.
-import { safeFetch, SafeFetchError } from "./src/safe-fetch.mjs";
+import assert from "node:assert/strict";
+import { safeFetch } from "./src/safe-fetch.mjs";
 
-const page = await safeFetch("iana.org", { allowedContentTypes: ["text/html"] });
-const title = /<title>([^<]*)<\/title>/i.exec(page.text())?.[1]?.trim();
-console.log("fetch   iana.org");
-console.log(`  ok    ${page.status}  ${page.url}`);
-console.log(`        title "${title}", ${page.bytes.length} bytes, ${page.redirects} redirects`);
-console.log("");
+const start = "https://example.com/";
+const target = new URL("/docs", start).href;
+const requests = [];
 
-console.log("fetch   one forbidden address, written eight ways");
-for (const spelling of ["127.0.0.1", "2130706433", "0x7f000001", "017700000001", "127.1", "[::ffff:127.0.0.1]", "127.0.0.1.nip.io", "localhost"]) {
-  try {
-    await safeFetch(`http://${spelling}/`);
-    console.log(`  FETCHED  ${spelling}`);
-  } catch (e) {
-    if (!(e instanceof SafeFetchError)) throw e;
-    console.log(`  refused  ${spelling.padEnd(20)} ${e.code} (${e.reason})`);
-  }
-}
+const page = await safeFetch(start, {
+  maxBytes: 5,
+  allowedContentTypes: ["text/plain"],
+  resolver: async () => ["93.184.215.14"],
+  fetch: async (url) => {
+    requests.push(url);
+    if (url === start) return Response.redirect(target, 302);
+    if (url === target) return new Response("Hello, world!");
+    throw new Error("Unexpected request");
+  },
+});
+
+assert.deepEqual(requests, [start, target]);
+assert.equal(page.url, target);
+assert.equal(page.status, 200);
+assert.equal(page.redirects, 1);
+assert.equal(page.text(), "Hello");
+assert.equal(page.truncated, true);
+
+console.log(page.status, page.url);
+console.log(`redirects=${page.redirects} bytes=${page.bytes.length} truncated=${page.truncated}`);

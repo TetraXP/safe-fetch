@@ -1,11 +1,11 @@
-// All network is mocked: the resolver and fetch are fakes in this file.
+// HTTP requests use fixtures. System DNS tests use localhost and an invalid name.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { safeFetch, SafeFetchError, checkUrl, checkHost, isBlockedIp, parseUrl, dohResolver, systemResolver, normalizeBlockHosts, defaults } from "../src/safe-fetch.mjs";
 
 const PUBLIC_IP = "93.184.215.14";
 
-// A fake internet. dns: host -> [ips] (unknown hosts resolve to PUBLIC_IP). pages: url -> (init) => Response.
+// Unknown hosts get PUBLIC_IP. Each page fixture receives the request options.
 function world() {
   const w = { calls: [], lookups: [], dns: {}, pages: {} };
   w.resolver = async (host) => { w.lookups.push(host); return w.dns[host] ?? [PUBLIC_IP]; };
@@ -26,7 +26,6 @@ const refused = async (promise, code) => {
   await assert.rejects(promise, (e) => e instanceof SafeFetchError && (!code || e.code === code) && typeof e.message === "string" && e.message.length > 0);
 };
 
-// ---------------------------------------------------------------------------------------------
 // The table of hostile addresses
 
 const HOSTILE = [
@@ -105,7 +104,6 @@ test("isBlockedIp: private, loopback, link-local, tunnels and junk are blocked; 
   }
 });
 
-// ---------------------------------------------------------------------------------------------
 // DNS
 
 test("names that resolve to private networks are refused before any request", async () => {
@@ -153,7 +151,6 @@ test("DNS is asked once per name per call, not once per hop", async () => {
   assert.deepEqual(w.lookups, ["example-shop.com"]);
 });
 
-// ---------------------------------------------------------------------------------------------
 // Redirects
 
 test("redirects are followed by hand and every hop is re-validated", async () => {
@@ -210,7 +207,6 @@ test("credentials are dropped when a redirect leaves the site", async () => {
   assert.equal(w.calls[1].init.headers.Accept, "text/html");
 });
 
-// ---------------------------------------------------------------------------------------------
 // Content type, size, time, status
 
 test("any content type is allowed by default; allowedContentTypes narrows it", async () => {
@@ -320,8 +316,7 @@ test("a good fetch returns bytes, text, status and headers", async () => {
   assert.equal(w.calls[0].init.method, "GET");
 });
 
-// ---------------------------------------------------------------------------------------------
-// Review fixes
+// Regression tests
 
 const dohWorld = (answer) => async (input, init) => {
   const u = new URL(String(input));
