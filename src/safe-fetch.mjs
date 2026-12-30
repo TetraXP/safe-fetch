@@ -7,8 +7,6 @@ export const defaults = Object.freeze({
   dohUrl: "https://cloudflare-dns.com/dns-query",
 });
 
-// Errors
-
 const MESSAGES = {
   invalid_url: "That address cannot be fetched: use a plain http or https address with a public site name.",
   blocked_host: "That site name is on the refused list: use a public site name instead.",
@@ -37,8 +35,6 @@ export class SafeFetchError extends Error {
   }
 }
 
-// Names
-
 // Match exact hostnames and subdomains. Callers may add suffixes with blockHosts.
 export const BLOCKED_SUFFIXES = Object.freeze([
   "localhost", "local", "internal", "arpa", "lan", "home", "corp", "intranet", "private", "localdomain",
@@ -50,7 +46,6 @@ const TLD = /^(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59})$/;
 
 const badOption = (name, need) => new SafeFetchError("bad_option", name, { need });
 
-// Normalize suffixes once and reject malformed entries before a request starts.
 export function normalizeBlockHosts(list) {
   if (list === undefined || list === null) return [];
   if (!Array.isArray(list)) throw badOption("blockHosts", "give a list of site names, such as [\"corp-tools.io\"]");
@@ -68,27 +63,27 @@ export function normalizeBlockHosts(list) {
   });
 }
 
-// Returns null when the URL may be fetched, otherwise a short reason.
+// A null result only clears URL policy. DNS validation happens separately.
 export function checkUrl(u, blockHosts = []) {
   if (u.protocol !== "http:" && u.protocol !== "https:") return "scheme";
   if (u.username || u.password) return "credentials";
-  if (u.port !== "") return "port"; // the parser drops :80 on http and :443 on https; anything else is explicit
+  if (u.port !== "") return "port"; // URL strips the default port.
   return checkHost(u.hostname, blockHosts);
 }
 
-// Returns null when the host is a public DNS name, otherwise "host", "ip" or "blocked_host".
+// Return null for an allowed hostname, or a policy error code.
 export function checkHost(hostname, blockHosts = []) {
   let h = String(hostname || "").toLowerCase();
   if (!h) return "host";
   if (h.startsWith("[") || h.includes(":")) return "ip"; // IPv6 literal, including IPv4-mapped
-  if (h.endsWith(".")) h = h.slice(0, -1); // one trailing dot is the same name...
-  if (!h || h.endsWith(".")) return "host"; // ...two is not a name at all
+  // A fully qualified name may have one trailing root dot.
+  if (h.endsWith(".")) h = h.slice(0, -1);
+  if (!h || h.endsWith(".")) return "host";
   if (h.length > 253) return "host";
   const labels = h.split(".");
-  if (labels.length < 2) return "host"; // "localhost", "metadata", "0", bare words
+  if (labels.length < 2) return "host";
   const last = labels[labels.length - 1];
-  // The URL parser already turns decimal, octal and hex IPv4 into dotted form. Refuse any
-  // all-numeric or hex-looking final label as well, so no spelling of an address gets through.
+  // Direct callers can pass numeric labels that URL would normalize to dotted IPv4.
   if (/^(?:0x[0-9a-f]*|[0-9]+)$/.test(last) || /^[0-9.]+$/.test(h)) return "ip";
   if (!labels.every((l) => LABEL.test(l)) || !TLD.test(last)) return "host";
   for (const s of [...BLOCKED_SUFFIXES, ...normalizeBlockHosts(blockHosts)]) if (h === s || h.endsWith(`.${s}`)) return "blocked_host";
@@ -104,7 +99,7 @@ export function parseUrl(input, { blockHosts = [], maxUrlLength = defaults.maxUr
     if (typeof input !== "string") throw new SafeFetchError("invalid_url", "not text");
     const s = input.trim();
     if (!s || s.length > maxUrlLength || /[\s\u0000-\u001f\u007f\\]/.test(s)) throw new SafeFetchError("invalid_url", "bad characters or length");
-    // "example.com:443" is a host and a port, not a scheme called "example.com". Port 80 means http.
+    // Check for a port first because "example.com:" also matches the scheme pattern.
     const hostPort = /^[^/?#@:]+:(\d{1,5})(?=[/?#]|$)/.exec(s);
     const hasScheme = !hostPort && /^[a-z][a-z0-9+.-]*:/i.test(s);
     if (hasScheme && !/^https?:\/\//i.test(s)) throw new SafeFetchError("invalid_url", "scheme");
@@ -116,8 +111,6 @@ export function parseUrl(input, { blockHosts = [], maxUrlLength = defaults.maxUr
   if (u.hostname.endsWith(".")) u.hostname = u.hostname.slice(0, -1);
   return u;
 }
-
-// Addresses
 
 function parseV4(s) {
   const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(s);
@@ -154,9 +147,7 @@ function v4Blocked([a, b, c]) {
     (a === 198 && (b === 18 || b === 19)) || (a === 198 && b === 51 && c === 100) || (a === 203 && b === 0 && c === 113);
 }
 
-// True for any address that is not plainly public: private, loopback, link-local, CGNAT,
-// documentation, multicast, reserved, and IPv6 forms that embed or tunnel an IPv4 address.
-// Anything it cannot parse counts as blocked.
+// Block unparseable addresses. IPv4-mapped IPv6 addresses follow the IPv4 rules.
 export function isBlockedIp(ip) {
   const s = String(ip || "").trim();
   const v4 = parseV4(s);
@@ -164,8 +155,7 @@ export function isBlockedIp(ip) {
   const w = expandV6(s);
   if (!w) return true;
   if (w.slice(0, 5).every((x) => x === 0) && (w[5] === 0xffff || w[5] === 0)) {
-    // ::ffff:a.b.c.d (mapped) is judged by its IPv4 part. ::a.b.c.d (deprecated compatible form),
-    // :: and ::1 are all outside 2000::/3 and blocked.
+    // Reject ::, ::1 and deprecated IPv4-compatible addresses.
     return w[5] === 0 ? true : v4Blocked([w[6] >> 8, w[6] & 255, w[7] >> 8, w[7] & 255]);
   }
   if ((w[0] & 0xe000) !== 0x2000) return true; // outside 2000::/3 global unicast
@@ -176,9 +166,6 @@ export function isBlockedIp(ip) {
   return false;
 }
 
-// DNS
-
-// Request both A and AAAA records through the configured DNS-over-HTTPS service.
 export function dohResolver({ dohUrl = defaults.dohUrl, fetch: f = globalThis.fetch } = {}) {
   return async (host, { signal } = {}) => {
     const ask = async (type) => {
@@ -193,8 +180,7 @@ export function dohResolver({ dohUrl = defaults.dohUrl, fetch: f = globalThis.fe
       if (!r.ok) throw new SafeFetchError("dns_failed", "resolver");
       let j;
       try { j = await r.json(); } catch { throw new SafeFetchError("dns_failed", "resolver"); }
-      // Status 0 is an answer and 3 is "no such name". Anything else (SERVFAIL, REFUSED...) or a
-      // cut-short answer (TC) is not an answer we can trust, so it fails closed.
+      // Accept NOERROR (0) and NXDOMAIN (3). A truncated answer could omit a blocked address.
       if (!j || typeof j !== "object" || ![0, 3].includes(Number(j.Status)) || j.TC === true) throw new SafeFetchError("dns_failed", "resolver");
       return (Array.isArray(j.Answer) ? j.Answer : []).filter((a) => a && (Number(a.type) === 1 || Number(a.type) === 28)).map((a) => String(a.data));
     };
@@ -210,9 +196,6 @@ export async function systemResolver(host) {
   return found.map((x) => x.address);
 }
 
-// Fetching
-
-// An AbortController that follows an optional parent signal and gives up after ms.
 function deadline(parent, ms) {
   const ctrl = new AbortController();
   const onAbort = () => ctrl.abort(new SafeFetchError("aborted"));
@@ -221,7 +204,7 @@ function deadline(parent, ms) {
   return { signal: ctrl.signal, done: () => { clearTimeout(timer); parent?.removeEventListener("abort", onAbort); } };
 }
 
-// Rejects as soon as the signal aborts, even if the thing awaited ignores the signal.
+// Custom resolvers and fetch implementations may ignore the abort signal.
 function raceAbort(promise, signal) {
   if (signal.aborted) return Promise.reject(signal.reason);
   return new Promise((resolve, reject) => {
@@ -240,7 +223,7 @@ function classify(e, signal) {
 
 const discard = (res) => { try { Promise.resolve(res.body?.cancel()).catch(() => {}); } catch { /* already closed */ } };
 
-// The server chooses this text, so only a plain "type/subtype" is ever shown; anything else is "other".
+// Restrict server-supplied text in error messages to a short media type.
 function shownType(contentType) {
   const t = String(contentType || "").split(";")[0].trim();
   if (!t) return "none";
@@ -257,7 +240,6 @@ function typeAllowed(contentType, allowed) {
   });
 }
 
-// Reads at most max bytes, then stops pulling from the source.
 async function readCapped(res, max, signal) {
   const chunks = [];
   let total = 0;
@@ -270,6 +252,7 @@ async function readCapped(res, max, signal) {
         if (done) break;
         chunks.push(value);
         total += value.byteLength;
+        // At exactly max bytes, read again to distinguish EOF from truncation.
         if (total > max) { truncated = true; break; }
       }
     } finally {
@@ -293,7 +276,6 @@ const SENSITIVE = ["authorization", "cookie", "proxy-authorization"];
 const HEADER_NAME = /^[!#$%&'*+.^_`|~0-9a-z-]+$/i;
 const MAX_TIMER_MS = 2 ** 31 - 1; // the largest delay setTimeout accepts
 
-// Accepts a Headers object, a list of [name, value] pairs, or a plain object. Returns a plain object.
 function toHeaders(h) {
   if (h === undefined || h === null) return {};
   const need = "give a Headers object, a list of [name, value] pairs, or a plain object of text values";
@@ -316,7 +298,6 @@ function toHeaders(h) {
 
 const isCount = (n, min, max) => Number.isSafeInteger(n) && n >= min && n <= max;
 
-// Checks every option once, before any lookup or request, and returns clean values.
 function readOptions(options) {
   if (options === undefined) options = {};
   if (options === null || typeof options !== "object" || Array.isArray(options)) throw badOption("options", "pass an object, such as { maxBytes: 100000 }");

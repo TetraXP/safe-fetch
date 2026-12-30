@@ -5,7 +5,6 @@ import { safeFetch, SafeFetchError, checkUrl, checkHost, isBlockedIp, parseUrl, 
 
 const PUBLIC_IP = "93.184.215.14";
 
-// Unknown hosts get PUBLIC_IP. Each page fixture receives the request options.
 function world() {
   const w = { calls: [], lookups: [], dns: {}, pages: {} };
   w.resolver = async (host) => { w.lookups.push(host); return w.dns[host] ?? [PUBLIC_IP]; };
@@ -26,30 +25,28 @@ const refused = async (promise, code) => {
   await assert.rejects(promise, (e) => e instanceof SafeFetchError && (!code || e.code === code) && typeof e.message === "string" && e.message.length > 0);
 };
 
-// The table of hostile addresses
-
 const HOSTILE = [
-  // loopback, every spelling
+  // Loopback and unspecified addresses
   "http://127.0.0.1/", "http://127.1/", "http://2130706433/", "http://0x7f000001/", "http://017700000001/",
   "http://0177.0.0.1/", "http://0x7f.0x0.0x0.0x1/", "http://0x7f.1/", "http://%31%32%37.0.0.1/", "http://①②⑦.0.0.1/",
   "http://127.0.0.1./", "http://0/", "http://0.0.0.0/", "http://[::]/", "http://[::1]/", "http://[0:0:0:0:0:0:0:1]/",
   "http://[::ffff:127.0.0.1]/", "http://[::ffff:7f00:1]/", "http://[fe80::1%25eth0]/",
-  // private, link-local (cloud metadata), CGNAT, and public literals too
+  // Private, link-local, CGNAT and public IP literals
   "http://10.0.0.1/", "http://192.168.1.1/", "http://172.16.0.1/", "http://100.64.0.1/", "http://169.254.169.254/latest/meta-data/",
   "http://[::ffff:a9fe:a9fe]/", "http://1.1.1.1/", "http://[2606:4700:4700::1111]/",
-  // names that are local, internal, or "resolve to the IP in the name" services
+  // Internal names, wildcard DNS services and invalid labels
   "http://localhost/", "http://LOCALHOST./", "http://localhost:8787/", "http://app.localhost/", "http://printer.local/",
   "http://metadata.google.internal/computeMetadata/v1/", "http://router.lan/", "http://1.0.0.127.in-addr.arpa/",
   "http://metadata/", "http://intranet/", "http://127.0.0.1.nip.io/", "http://10.0.0.1.sslip.io/",
   "http://example.com../", "http://exa_mple.com/", "http://-example.com/", `http://${"a".repeat(64)}.com/`,
-  // schemes, credentials, ports
+  // Schemes, credentials and ports
   "ftp://example.com/", "file:///etc/passwd", "javascript:alert(1)", "data:text/html,hi", "gopher://example.com:70/",
   "ws://example.com/", "http://user:pass@example.com/", "http://example.com@127.0.0.1/", "https://example.com:8443/",
   "http://example.com:22/", "https://example.com:80/", "http://example.com:443/", "http://example.com\\@127.0.0.1/",
   " http://exam ple.com/", "", "   ",
 ];
 
-test("the SSRF table: every hostile address is refused before any request leaves", async () => {
+test("invalid and blocked URLs fail before DNS or HTTP", async () => {
   assert.ok(HOSTILE.length >= 55);
   const w = world();
   for (const url of HOSTILE) {
@@ -60,13 +57,13 @@ test("the SSRF table: every hostile address is refused before any request leaves
   assert.equal(w.lookups.length, 0, "a hostile address made a DNS lookup");
 });
 
-test("non-string input and oversized urls are refused", async () => {
+test("invalid input types and oversized URL strings are rejected", async () => {
   const w = world();
   for (const v of [42, null, undefined, {}, ["http://example.com"], `https://example.com/${"a".repeat(2100)}`]) await refused(w.get(v), "invalid_url");
   assert.equal(w.calls.length, 0);
 });
 
-test("the many spellings of 127.0.0.1 are all refused", () => {
+test("parseUrl rejects loopback aliases", () => {
   for (const s of ["127.0.0.1", "127.1", "2130706433", "0x7f000001", "017700000001", "0177.0.0.1", "0x7f.0.0.1", "[::ffff:127.0.0.1]", "[::ffff:7f00:1]", "[::1]", "127.0.0.1.nip.io", "localhost"]) {
     assert.throws(() => parseUrl(`http://${s}/`), SafeFetchError, s);
   }
@@ -82,20 +79,19 @@ test("ordinary addresses are accepted and normalised", () => {
   assert.equal(checkUrl(new URL("https://example.com/")), null);
 });
 
-test("blockHosts adds your own refused names, subdomains included", async () => {
+test("blockHosts covers domains and subdomains on initial requests and redirects", async () => {
   const w = world();
   w.pages["https://example-shop.com/"] = html("ok");
   await refused(w.get("https://admin.corp-tools.io/", { blockHosts: ["corp-tools.io"] }), "blocked_host");
   await refused(w.get("https://corp-tools.io/", { blockHosts: ["*.corp-tools.io", "corp-tools.io"] }), "blocked_host");
   assert.equal(checkHost("example-shop.com", ["corp-tools.io"]), null);
   assert.equal((await w.get("https://example-shop.com/", { blockHosts: ["corp-tools.io"] })).status, 200);
-  // and a redirect into your own names is caught too
   w.pages["https://example-shop.com/"] = redirect("https://corp-tools.io/x");
   await refused(w.get("https://example-shop.com/", { blockHosts: ["corp-tools.io"] }), "blocked_host");
   assert.equal(w.calls.length, 2);
 });
 
-test("isBlockedIp: private, loopback, link-local, tunnels and junk are blocked; public is not", () => {
+test("isBlockedIp rejects private, reserved and malformed addresses", () => {
   for (const ip of ["10.1.1.1", "127.0.0.1", "0.0.0.0", "100.64.1.1", "169.254.1.1", "172.31.255.255", "192.168.0.1", "198.18.0.1",
     "224.0.0.1", "255.255.255.255", "::", "::1", "fe80::1", "fc00::1", "fd12:3456::1", "::ffff:192.168.1.1", "::ffff:c0a8:101",
     "64:ff9b::a00:1", "2001:db8::1", "2002:c0a8:101::1", "2001::1", "ff02::1", "not-an-ip", "", "999.1.1.1"]) assert.equal(isBlockedIp(ip), true, ip);
@@ -103,8 +99,6 @@ test("isBlockedIp: private, loopback, link-local, tunnels and junk are blocked; 
     assert.equal(isBlockedIp(ip), false, ip);
   }
 });
-
-// DNS
 
 test("names that resolve to private networks are refused before any request", async () => {
   const w = world();
@@ -143,7 +137,7 @@ test("the default resolver asks DNS over HTTPS for A and AAAA, and refuses priva
   await refused(resolve("x.example-shop.com", {}), "dns_failed");
 });
 
-test("DNS is asked once per name per call, not once per hop", async () => {
+test("same-host redirects reuse the DNS check", async () => {
   const w = world();
   w.pages["https://example-shop.com/"] = redirect("/a");
   w.pages["https://example-shop.com/a"] = html("done");
@@ -151,9 +145,7 @@ test("DNS is asked once per name per call, not once per hop", async () => {
   assert.deepEqual(w.lookups, ["example-shop.com"]);
 });
 
-// Redirects
-
-test("redirects are followed by hand and every hop is re-validated", async () => {
+test("redirect targets pass URL and DNS checks before the next request", async () => {
   const w = world();
   const hostile = ["http://127.0.0.1/", "http://169.254.169.254/latest/meta-data/", "http://[::1]/", "http://localhost/admin",
     "https://example-shop.com:8443/", "file:///etc/passwd", "http://user@example-shop.com/", "http://0x7f000001/", "gopher://example-shop.com/"];
@@ -164,7 +156,6 @@ test("redirects are followed by hand and every hop is re-validated", async () =>
     assert.deepEqual(w.calls.map((c) => c.url), ["https://example-shop.com/"], to);
     for (const c of w.calls) assert.equal(c.init.redirect, "manual");
   }
-  // a hop to a public name that resolves privately
   w.calls = [];
   w.dns["rebind.example-shop.com"] = ["10.9.8.7"];
   w.pages["https://example-shop.com/"] = redirect("https://rebind.example-shop.com/");
@@ -172,7 +163,7 @@ test("redirects are followed by hand and every hop is re-validated", async () =>
   assert.equal(w.calls.length, 1);
 });
 
-test("at most three redirects by default; relative Location works; the result says where it ended", async () => {
+test("relative redirects resolve against the current URL and count toward the default limit of three", async () => {
   const w = world();
   w.pages["http://example-shop.com/"] = redirect("https://example-shop.com/");
   w.pages["https://example-shop.com/"] = redirect("/home", 308);
@@ -207,8 +198,6 @@ test("credentials are dropped when a redirect leaves the site", async () => {
   assert.equal(w.calls[1].init.headers.Accept, "text/html");
 });
 
-// Content type, size, time, status
-
 test("any content type is allowed by default; allowedContentTypes narrows it", async () => {
   const w = world();
   w.pages["https://example-shop.com/"] = () => new Response("{}", { headers: { "Content-Type": "application/json" } });
@@ -225,7 +214,7 @@ test("any content type is allowed by default; allowedContentTypes narrows it", a
   assert.equal((await w.get("https://example-shop.com/", { allowedContentTypes: ["text/*"] })).status, 200);
 });
 
-test("reading stops at maxBytes and the rest of the page is never pulled", async () => {
+test("the reader returns maxBytes and stops before draining the stream", async () => {
   const w = world();
   let pulled = 0;
   const chunk = new TextEncoder().encode(`<p>${"x".repeat(64 * 1024 - 7)}</p>`);
@@ -238,7 +227,7 @@ test("reading stops at maxBytes and the rest of the page is never pulled", async
   assert.ok(pulled <= 26, `pulled ${pulled} chunks`);
 });
 
-test("a page that ends exactly at the cap is not called truncated; one byte over is", async () => {
+test("truncated is true only when the body exceeds maxBytes", async () => {
   const w = world();
   w.pages["https://example-shop.com/"] = html("y".repeat(1000));
   const exact = await w.get("https://example-shop.com/", { maxBytes: 1000 });
@@ -316,8 +305,6 @@ test("a good fetch returns bytes, text, status and headers", async () => {
   assert.equal(w.calls[0].init.method, "GET");
 });
 
-// Regression tests
-
 const dohWorld = (answer) => async (input, init) => {
   const u = new URL(String(input));
   if (!String(input).startsWith(defaults.dohUrl)) return html("ok")(init);
@@ -325,7 +312,7 @@ const dohWorld = (answer) => async (input, init) => {
 };
 
 test("systemResolver asks the machine's own DNS and returns plain addresses", async () => {
-  const ips = await systemResolver("localhost"); // answered from the hosts file, no network
+  const ips = await systemResolver("localhost");
   assert.ok(Array.isArray(ips) && ips.length > 0);
   for (const ip of ips) assert.equal(typeof ip, "string");
   assert.ok(ips.every(isBlockedIp));
@@ -339,7 +326,7 @@ test("DoH: a failed A answer (SERVFAIL, REFUSED, truncated) fails closed even if
     const fetch = dohWorld((type) => (type === "A" ? { ...bad, Answer: [] } : { Status: 0, Answer: [{ type: 28, data: "2606:4700:4700::1111" }] }));
     await refused(safeFetch("https://a.example-shop.com/", { fetch }), "dns_failed");
   }
-  // NXDOMAIN for one family is normal
+  // This resolver accepts an A record even if the AAAA query returns NXDOMAIN.
   const fetch = dohWorld((type) => (type === "A" ? { Status: 0, Answer: [{ type: 1, data: PUBLIC_IP }] } : { Status: 3 }));
   assert.equal((await safeFetch("https://a.example-shop.com/", { fetch })).text(), "ok");
 });
@@ -367,7 +354,6 @@ test("DoH: the abort signal reaches the DoH request, and a dohUrl with a query s
     assert.equal(r.url.searchParams.get("name"), "a.example-shop.com");
     assert.ok(!r.url.href.includes("?ct=x?"));
   }
-  // through safeFetch: the deadline signal handed to DoH aborts when the caller's signal does
   const signals = [];
   const caller = new AbortController();
   const hang = (input, init) => { signals.push(init.signal); return new Promise(() => {}); };
@@ -377,7 +363,7 @@ test("DoH: the abort signal reaches the DoH request, and a dohUrl with a query s
   assert.ok(signals.length >= 1 && signals.every((x) => x.aborted));
 });
 
-test("error messages never carry text from the network or from the typed address", async () => {
+test("errors omit unsafe media types, URLs and option values", async () => {
   const w = world();
   for (const evil of ["<img src=x onerror=alert(1)>/x", "text/html<script>", "a b/c", "x".repeat(300) + "/y"]) {
     w.pages["https://example-shop.com/"] = () => new Response("x", { headers: { "Content-Type": evil } });
@@ -389,7 +375,6 @@ test("error messages never carry text from the network or from the typed address
   }
   w.pages["https://example-shop.com/"] = () => new Response("x", { headers: { "Content-Type": "image/png" } });
   await assert.rejects(w.get("https://example-shop.com/", { allowedContentTypes: ["text/html"] }), (e) => e.reason === "image/png");
-  // typed input, redirect targets and bad option values stay out of message and reason
   const typed = "http://<b>evil</b>.example-shop.com:99999/<script>";
   for (const run of [() => w.get(typed), () => w.get("https://example-shop.com/", { blockHosts: ["<b>x</b>"] }), () => w.get("https://example-shop.com/", { maxBytes: "<b>x</b>" })]) {
     await assert.rejects(run(), (e) => !/[<>]|evil|script/.test(e.message + e.reason));
@@ -441,7 +426,7 @@ test("isBlockedIp: the deprecated IPv4-compatible IPv6 form is blocked", () => {
   assert.equal(isBlockedIp("::ffff:8.8.8.8"), false, "a mapped public address stays allowed");
 });
 
-test("isBlockedIp: every reserved range edge is blocked, and the neighbours are not", () => {
+test("isBlockedIp distinguishes reserved ranges from adjacent public addresses", () => {
   const blocked = ["192.0.0.0", "192.0.0.255", "192.0.2.0", "192.0.2.255", "192.88.99.0", "192.88.99.255", "198.18.0.0", "198.19.0.1", "198.19.255.255",
     "198.51.100.0", "198.51.100.255", "203.0.113.0", "203.0.113.255", "100.64.0.0", "100.127.255.255", "3fff::", "3fff:fff:ffff::1", "3fff:0fff:ffff:ffff:ffff:ffff:ffff:ffff",
     "172.16.0.0", "172.31.255.255", "169.254.0.0", "239.255.255.255", "240.0.0.1"];
@@ -450,7 +435,7 @@ test("isBlockedIp: every reserved range edge is blocked, and the neighbours are 
   for (const ip of open) assert.equal(isBlockedIp(ip), false, ip);
 });
 
-test("sensitive headers are stripped when a redirect changes site or downgrades to http, in any case, and kept on the same origin", async () => {
+test("only same-origin redirects retain sensitive headers", async () => {
   const sens = { Authorization: "Bearer s", cookie: "a=b", "PROXY-AUTHORIZATION": "Basic x", Accept: "text/html" };
   const gone = (h) => ["authorization", "cookie", "proxy-authorization"].every((k) => !Object.keys(h).some((n) => n.toLowerCase() === k));
   for (const [from, to] of [["https://example-shop.com/", "https://other-site.com/"], ["https://example-shop.com/", "http://example-shop.com/"], ["https://example-shop.com/", "https://www.example-shop.com/"], ["https://example-shop.com/", "https://example-shop.com:8443/"]]) {
@@ -470,7 +455,7 @@ test("sensitive headers are stripped when a redirect changes site or downgrades 
   assert.equal(w.calls[1].init.headers.Authorization, "Bearer s");
   assert.equal(w.calls[1].init.headers.cookie, "a=b");
   assert.equal(w.calls[1].init.headers["PROXY-AUTHORIZATION"], "Basic x");
-  // and once dropped, a later hop back to the first site does not bring them back
+  // Returning to the first site must not restore credentials.
   const w2 = world();
   w2.pages["https://example-shop.com/"] = redirect("https://other-site.com/");
   w2.pages["https://other-site.com/"] = redirect("https://example-shop.com/back");
@@ -560,7 +545,6 @@ test("bad option values are refused with bad_option before any lookup or request
     await assert.rejects(safeFetch("https://example-shop.com/", o), (e) => e instanceof SafeFetchError && e.code === "bad_option" && e.reason === "options", String(o));
   }
   assert.equal(w.calls.length + w.lookups.length, 0);
-  // fine values still work, including explicit undefined and a timeout above what setTimeout takes
   assert.equal((await w.get("https://example-shop.com/", { maxBytes: undefined, timeoutMs: 2 ** 31, maxRedirects: 0, allowedContentTypes: null, blockHosts: [], headers: undefined })).status, 200);
 });
 
@@ -574,14 +558,13 @@ test("headers: a Headers object, a list of pairs and a plain object are all sent
   await w.get("https://example-shop.com/", { headers: { "X-Three": "3", Count: 4 } });
   assert.deepEqual(w.calls[2].init.headers, { "X-Three": "3", Count: "4" });
   assert.deepEqual(Object.keys(w.calls[1].init.headers).filter((k) => /^\d+$/.test(k)), []);
-  // sensitive names from a Headers object are stripped on a site change too
   w.pages["https://example-shop.com/"] = redirect("https://other-site.com/");
   w.pages["https://other-site.com/"] = html("x");
   await w.get("https://example-shop.com/", { headers: new Headers({ Authorization: "x", Cookie: "y" }) });
   assert.deepEqual(w.calls.at(-1).init.headers, {});
 });
 
-test("a URL object is held to maxUrlLength too", async () => {
+test("maxUrlLength applies to URL objects", async () => {
   const w = world();
   await refused(w.get(new URL(`https://example-shop.com/${"a".repeat(2100)}`)), "invalid_url");
   await refused(w.get(new URL("https://example-shop.com/aaaaaaaaaaaaaaaaaaaa"), { maxUrlLength: 30 }), "invalid_url");

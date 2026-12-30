@@ -1,13 +1,2 @@
-fetch   iana.org
-  ok    200  https://www.iana.org/
-        title "Internet Assigned Numbers Authority", 6253 bytes, 1 redirects
-
-fetch   one forbidden address, written eight ways
-  refused  127.0.0.1            invalid_url (ip)
-  refused  2130706433           invalid_url (ip)
-  refused  0x7f000001           invalid_url (ip)
-  refused  017700000001         invalid_url (ip)
-  refused  127.1                invalid_url (ip)
-  refused  [::ffff:127.0.0.1]   invalid_url (ip)
-  refused  127.0.0.1.nip.io     blocked_host (blocked_host)
-  refused  localhost            invalid_url (host)
+200 https://example.com/docs
+redirects=1 bytes=5 truncated=true

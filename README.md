@@ -1,8 +1,8 @@
 # safe-fetch
 
-A dependency-free JavaScript client for server-side GET requests to user-supplied URLs. It checks the destination on each redirect, limits the response body, and shares one deadline across DNS, redirects, and reads.
+`safeFetch` makes server-side GET requests to user-supplied URLs without external dependencies. It checks redirect targets, caps the returned bytes and sets one deadline for DNS, redirects and body reads.
 
-**Network boundary.** The DNS check and the HTTP connection are separate. The client cannot pin the connection to a checked IP. For untrusted URLs, enforce outbound network restrictions at the firewall or proxy too. See [Deployment](#deployment).
+**Restrict outbound traffic at your firewall or proxy.** The HTTP client resolves the hostname independently and can connect to a different IP from the one `safeFetch` checked. See [Deployment](#deployment).
 
 ## Quick start
 
@@ -35,12 +35,12 @@ redirects=1 bytes=5 truncated=true
 
 ## Request behavior
 
-`safeFetch(input, options)` accepts a string or a `URL`. A bare hostname defaults to HTTPS. A bare hostname with port 80 uses HTTP. Explicit URLs must use HTTP or HTTPS on their default port.
+`safeFetch(input, options)` accepts a string or a `URL`. Bare hostnames default to HTTPS unless the port is 80. Only HTTP on port 80 and HTTPS on port 443 are allowed.
 
 1. Validate options and the input URL. Reject embedded credentials, IP literals and blocked hostnames.
-2. Resolve the hostname. A single disallowed address rejects the entire answer. Cache the validation result for that hostname only for the duration of this call.
+2. Check DNS results once per hostname per call. Reject the request if any address is blocked.
 3. Follow 301, 302, 303, 307 and 308 redirects manually. Check the next URL before sending a request. On an origin change, drop `Authorization`, `Cookie` and `Proxy-Authorization`. Other caller-supplied headers can cross origins. Avoid custom headers containing secrets.
-4. Require a final 2xx response and check its media type if configured. Read up to the byte limit.
+4. Require a final 2xx response and check its media type if configured. Return at most `maxBytes` bytes.
 
 The result includes the final `url`, `status`, `headers`, redirect count in `redirects`, a `Uint8Array` in `bytes`, and a `truncated` flag. Call `text()` to decode the stored bytes as UTF-8. Check `truncated` before parsing a document that needs to be complete.
 
@@ -52,10 +52,10 @@ The result includes the final `url`, `status`, `headers`, redirect count in `red
 | `maxBytes` | `1572864` | Maximum bytes returned (1.5 MiB). Larger responses set `truncated` to true. |
 | `maxRedirects` | `3` | Integer from 0 to 20. Set to 0 to reject redirects. |
 | `maxUrlLength` | `2048` | Character limit for the initial URL. |
-| `allowedContentTypes` | Unrestricted | Nonempty list such as `["text/html", "text/plain"]`. Wildcards such as `text/*` work. A list requires a content type. |
+| `allowedContentTypes` | Unrestricted | A nonempty list such as `["text/html", "image/*"]`. Even `["*/*"]` requires a Content-Type header. |
 | `blockHosts` | `[]` | Additional domains to reject, including their subdomains. |
-| `headers` | `{}` | A Headers instance, an object or an array of name/value pairs. |
-| `signal` | None | AbortSignal for caller cancellation. |
+| `headers` | `{}` | A `Headers` instance, a plain object or an array of name/value pairs. |
+| `signal` | None | An `AbortSignal` for caller cancellation. |
 | `resolver` | `dohResolver` | Async function that receives the hostname and `{ signal }` and returns all IPs. |
 | `dohUrl` | `https://cloudflare-dns.com/dns-query` | DNS-over-HTTPS endpoint used by the default resolver. |
 | `fetch` | `globalThis.fetch` | HTTP implementation for requests and the default DNS resolver. Must respect manual redirects. |
@@ -75,9 +75,9 @@ Catch `SafeFetchError` and branch on `error.code`. The optional `reason` gives d
 ## Deployment
 
 - The default resolver sends hostnames to Cloudflare DNS over HTTPS. On Node, use `systemResolver` for the system DNS view, especially on networks with split DNS. It loads `node:dns` on demand.
-- Even with the same resolver, DNS answers can change before the connection opens. Apply egress rules independently of this library. See the [OWASP SSRF prevention guide](https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html).
+- Even with the same resolver, DNS answers can change before the connection opens. See the [OWASP SSRF prevention guide](https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html).
 - The byte limit applies to the returned data. A stream chunk can exceed the remaining budget before the client cancels the reader. Treat response content as untrusted.
-- CI covers Node.js 20 and 24. Other runtimes are outside the CI matrix.
+- CI runs on Node.js 20 and 24.
 
 ## Development
 
