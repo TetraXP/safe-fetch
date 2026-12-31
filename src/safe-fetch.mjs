@@ -166,14 +166,9 @@ export function isBlockedIp(ip) {
   return false;
 }
 
-async function request(fetchImpl, url, options) {
-  const response = await fetchImpl(url, options);
-  // An injected fetch may finish after its caller has already stopped waiting.
-  if (options.signal?.aborted) {
-    discard(response);
-    throw options.signal.reason;
-  }
-  return response;
+function request(fetchImpl, url, options) {
+  const start = () => fetchImpl(url, options);
+  return options.signal ? raceAbort(start, options.signal, discard) : start();
 }
 
 export function dohResolver({ dohUrl = defaults.dohUrl, fetch: f = globalThis.fetch } = {}) {
@@ -222,7 +217,7 @@ function deadline(parent, ms) {
 }
 
 // Custom resolvers and fetch implementations may ignore the abort signal.
-function raceAbort(start, signal) {
+function raceAbort(start, signal, discardLate) {
   if (signal.aborted) return Promise.reject(signal.reason);
   return new Promise((resolve, reject) => {
     const onAbort = () => reject(signal.reason);
@@ -230,7 +225,11 @@ function raceAbort(start, signal) {
     Promise.resolve().then(() => {
       signal.throwIfAborted();
       return start();
-    }).then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+    }).then((value) => {
+      // Cancellation can win after fetch resolves but before its response is delivered.
+      if (signal.aborted) discardLate?.(value);
+      else resolve(value);
+    }, reject).finally(() => signal.removeEventListener("abort", onAbort));
   });
 }
 
@@ -400,7 +399,7 @@ export async function safeFetch(input, options) {
         if (ips.some(isBlockedIp)) throw new SafeFetchError("private_address");
         checkedHosts.add(host);
       }
-      const res = await raceAbort(() => request(doFetch, cur.href, { method: "GET", redirect: "manual", headers: { ...headers }, signal }), signal);
+      const res = await request(doFetch, cur.href, { method: "GET", redirect: "manual", headers: { ...headers }, signal });
       if (REDIRECTS.has(res.status)) {
         const next = redirectTarget(res, cur, hop, opt);
         if (next.origin !== cur.origin) {

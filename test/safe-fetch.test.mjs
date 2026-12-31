@@ -689,3 +689,21 @@ test("aborting a pending read cancels the stream and releases the reader", async
   assert.equal(cancelled, true);
   assert.equal(body.locked, false);
 });
+
+test("an abort during response delivery cancels the body exactly once", async () => {
+  const caller = new AbortController();
+  let respond;
+  const fetch = () => new Promise(resolve => { respond = resolve; });
+  const request = world().get("https://example-shop.com/", { fetch, signal: caller.signal });
+  await nextTurn();
+  let cancellations = 0;
+  const body = new ReadableStream({ cancel() { cancellations++; } });
+  respond(new Response(body));
+  // The fetch has settled but the caller has not received the response yet.
+  await Promise.resolve();
+  caller.abort();
+  await refused(request, "aborted");
+  await nextTurn();
+  assert.equal(cancellations, 1);
+  assert.equal(body.locked, false);
+});
