@@ -281,6 +281,7 @@ async function readCapped(res, max, signal) {
     }
   } finally {
     reader.cancel().catch(() => {});
+    reader.releaseLock();
   }
   const bytes = new Uint8Array(Math.min(total, max));
   let offset = 0;

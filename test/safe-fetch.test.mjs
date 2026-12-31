@@ -662,3 +662,30 @@ test("a late response is discarded when fetch ignores cancellation", async () =>
   await nextTurn();
   assert.equal(late.bodyUsed, true);
 });
+
+test("response readers release their lock on completion, truncation and read failure", async () => {
+  const w = world();
+  const url = "https://example-shop.com/";
+  for (const body of ["abc", "abcd", new ReadableStream({ start(c) { c.error(new Error("disconnected")); } })]) {
+    const response = new Response(body);
+    w.pages[url] = () => response;
+    const request = w.get(url, { maxBytes: 3 });
+    if (typeof body === "string") assert.equal((await request).text(), "abc");
+    else await refused(request, "network");
+    assert.equal(response.body.locked, false);
+  }
+});
+
+test("aborting a pending read cancels the stream and releases the reader", async () => {
+  const w = world();
+  const caller = new AbortController();
+  let cancelled = false;
+  const body = new ReadableStream({
+    pull() { caller.abort(); },
+    cancel() { cancelled = true; },
+  }, { highWaterMark: 0 });
+  w.pages["https://example-shop.com/"] = () => new Response(body);
+  await refused(w.get("https://example-shop.com/", { signal: caller.signal }), "aborted");
+  assert.equal(cancelled, true);
+  assert.equal(body.locked, false);
+});
