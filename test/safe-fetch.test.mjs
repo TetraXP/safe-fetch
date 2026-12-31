@@ -605,3 +605,40 @@ test("a signal without listener cleanup is rejected before any lookup", async ()
   }), "bad_option");
   assert.deepEqual(w.lookups, []);
 });
+
+test("a failed DNS query cancels its sibling without cancelling the caller", async () => {
+  const caller = new AbortController();
+  let siblingCancelled = false;
+  const fetch = async (input, { signal }) => {
+    if (new URL(input).searchParams.get("type") === "AAAA") return new Response(null, { status: 503 });
+    return new Promise((_, reject) => {
+      signal.addEventListener("abort", () => {
+        siblingCancelled = true;
+        reject(signal.reason);
+      }, { once: true });
+    });
+  };
+  await refused(safeFetch("https://example-shop.com/", { fetch, signal: caller.signal }), "dns_failed");
+  assert.equal(siblingCancelled, true);
+  assert.equal(caller.signal.aborted, false);
+});
+
+test("a late response is discarded when fetch ignores cancellation", async () => {
+  const w = world();
+  const caller = new AbortController();
+  let respond;
+  const started = new Promise((ready) => {
+    w.pages["https://example-shop.com/"] = () => new Promise((resolve) => {
+      respond = resolve;
+      ready();
+    });
+  });
+  const request = w.get("https://example-shop.com/", { signal: caller.signal });
+  await started;
+  caller.abort();
+  await refused(request, "aborted");
+  const late = new Response("late");
+  respond(late);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(late.bodyUsed, true);
+});

@@ -166,6 +166,16 @@ export function isBlockedIp(ip) {
   return false;
 }
 
+async function request(fetchImpl, url, options) {
+  const response = await fetchImpl(url, options);
+  // An injected fetch may finish after its caller has already stopped waiting.
+  if (options.signal?.aborted) {
+    discard(response);
+    throw options.signal.reason;
+  }
+  return response;
+}
+
 export function dohResolver({ dohUrl = defaults.dohUrl, fetch: f = globalThis.fetch } = {}) {
   return async (host, { signal } = {}) => {
     const ask = async (type) => {
@@ -173,7 +183,7 @@ export function dohResolver({ dohUrl = defaults.dohUrl, fetch: f = globalThis.fe
       url.searchParams.set("name", host);
       url.searchParams.set("type", type);
       let r;
-      try { r = await f(url.href, { headers: { Accept: "application/dns-json" }, signal }); } catch (e) {
+      try { r = await request(f, url.href, { headers: { Accept: "application/dns-json" }, signal }); } catch (e) {
         if (signal?.aborted) throw e;
         throw new SafeFetchError("dns_failed", "resolver");
       }
@@ -201,7 +211,14 @@ function deadline(parent, ms) {
   const onAbort = () => ctrl.abort(new SafeFetchError("aborted"));
   if (parent?.aborted) onAbort(); else parent?.addEventListener("abort", onAbort, { once: true });
   const timer = setTimeout(() => ctrl.abort(new SafeFetchError("timeout")), ms);
-  return { signal: ctrl.signal, done: () => { clearTimeout(timer); parent?.removeEventListener("abort", onAbort); } };
+  return {
+    signal: ctrl.signal,
+    abort: (error) => ctrl.abort(error),
+    done() {
+      clearTimeout(timer);
+      parent?.removeEventListener("abort", onAbort);
+    },
+  };
 }
 
 // Custom resolvers and fetch implementations may ignore the abort signal.
@@ -364,7 +381,7 @@ export async function safeFetch(input, options) {
         if (ips.some(isBlockedIp)) throw new SafeFetchError("private_address");
         checkedHosts.add(host);
       }
-      const res = await raceAbort(() => doFetch(cur.href, { method: "GET", redirect: "manual", headers: { ...headers }, signal }), signal);
+      const res = await raceAbort(() => request(doFetch, cur.href, { method: "GET", redirect: "manual", headers: { ...headers }, signal }), signal);
       if (REDIRECTS.has(res.status)) {
         discard(res);
         const loc = res.headers.get("Location");
@@ -392,7 +409,9 @@ export async function safeFetch(input, options) {
       };
     }
   } catch (e) {
-    throw classify(e, signal);
+    const error = classify(e, signal);
+    dl.abort(error);
+    throw error;
   } finally {
     dl.done();
   }
