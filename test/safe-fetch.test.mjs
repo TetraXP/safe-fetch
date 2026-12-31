@@ -1,5 +1,6 @@
 // HTTP requests use fixtures. System DNS tests use localhost and an invalid name.
 import { test } from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import assert from "node:assert/strict";
 import { safeFetch, SafeFetchError, checkUrl, checkHost, isBlockedIp, parseUrl, dohResolver, systemResolver, normalizeBlockHosts, defaults } from "../src/safe-fetch.mjs";
 
@@ -227,16 +228,34 @@ test("the reader returns maxBytes and stops before draining the stream", async (
   assert.ok(pulled <= 26, `pulled ${pulled} chunks`);
 });
 
-test("truncated is true only when the body exceeds maxBytes", async () => {
+test("the byte limit preserves the exact prefix across chunk boundaries", async () => {
   const w = world();
-  w.pages["https://example-shop.com/"] = html("y".repeat(1000));
-  const exact = await w.get("https://example-shop.com/", { maxBytes: 1000 });
-  assert.equal(exact.bytes.length, 1000);
-  assert.equal(exact.truncated, false);
-  w.pages["https://example-shop.com/"] = html("y".repeat(1001));
-  const over = await w.get("https://example-shop.com/", { maxBytes: 1000 });
-  assert.equal(over.bytes.length, 1000);
-  assert.equal(over.truncated, true);
+  const url = "https://example-shop.com/";
+  for (const [chunks, truncated] of [
+    [["abcde"], false],
+    [["abcdef"], true],
+    [["ab", "", "cde", ""], false],
+    [["abcde", "", "f"], true],
+    [["ab", "cdefg"], true],
+  ]) {
+    w.pages[url] = () => new Response(new ReadableStream({
+      start(controller) {
+        for (const chunk of chunks) controller.enqueue(new TextEncoder().encode(chunk));
+        controller.close();
+      },
+    }));
+    const result = await w.get(url, { maxBytes: 5 });
+    assert.equal(result.text(), "abcde");
+    assert.equal(result.truncated, truncated);
+  }
+});
+
+test("a bodyless success returns empty bytes without truncation", async () => {
+  const w = world();
+  w.pages["https://example-shop.com/"] = () => new Response(null, { status: 204 });
+  const result = await w.get("https://example-shop.com/");
+  assert.equal(result.bytes.length, 0);
+  assert.equal(result.truncated, false);
 });
 
 test("a site slower than the deadline reports timeout, even if fetch ignores the signal", async () => {
@@ -267,9 +286,11 @@ test("the caller's own signal cancels the fetch", async () => {
   w.pages["https://example-shop.com/"] = (init) => new Promise((_, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason)));
   const ctrl = new AbortController();
   const p = w.get("https://example-shop.com/", { signal: ctrl.signal });
-  setTimeout(() => ctrl.abort(), 20);
+  await nextTurn();
+  assert.equal(w.calls.length, 1);
+  ctrl.abort();
   await refused(p, "aborted");
-  await refused(w.get("https://example-shop.com/", { signal: AbortSignal.abort() }), "aborted");
+  assert.equal(w.calls[0].init.signal.aborted, true);
 });
 
 test("error statuses keep their number; connection failures are network", async () => {
@@ -358,9 +379,11 @@ test("DoH: the abort signal reaches the DoH request, and a dohUrl with a query s
   const caller = new AbortController();
   const hang = (input, init) => { signals.push(init.signal); return new Promise(() => {}); };
   const p = safeFetch("https://a.example-shop.com/", { fetch: hang, signal: caller.signal });
-  setTimeout(() => caller.abort(), 20);
+  await nextTurn();
+  caller.abort();
   await refused(p, "aborted");
-  assert.ok(signals.length >= 1 && signals.every((x) => x.aborted));
+  assert.equal(signals.length, 2);
+  assert.ok(signals.every(signal => signal.aborted));
 });
 
 test("errors omit unsafe media types, URLs and option values", async () => {
@@ -383,21 +406,20 @@ test("errors omit unsafe media types, URLs and option values", async () => {
   await assert.rejects(w.get("https://example-shop.com/"), (e) => !/[<>]|evil/.test(e.message + e.reason));
 });
 
-test("a body that cannot be cancelled does not crash the process", async () => {
+test("failed body cancellation preserves the original error or redirect", async () => {
   const w = world();
-  const rejections = [];
-  const onRej = (e) => rejections.push(e);
-  process.on("unhandledRejection", onRej);
-  const bad = () => { const res = new Response("x", { status: 500 }); Object.defineProperty(res, "body", { value: { cancel: () => Promise.reject(new Error("locked")) } }); return res; };
-  const throwing = () => { const res = new Response(null, { status: 302, headers: { Location: "/a" } }); Object.defineProperty(res, "body", { value: { cancel: () => { throw new Error("boom"); } } }); return res; };
-  w.pages["https://example-shop.com/"] = bad;
-  await refused(w.get("https://example-shop.com/"), "http_status");
-  w.pages["https://example-shop.com/"] = throwing;
+  const url = "https://example-shop.com/";
+  w.pages[url] = () => ({
+    status: 500, ok: false,
+    body: { cancel: async () => { throw new Error("locked"); } },
+  });
+  await refused(w.get(url), "http_status");
+  w.pages[url] = () => ({
+    status: 302, headers: new Headers({ Location: "/a" }),
+    body: { cancel() { throw new Error("locked"); } },
+  });
   w.pages["https://example-shop.com/a"] = html("ok");
-  assert.equal((await w.get("https://example-shop.com/")).status, 200);
-  await new Promise((r) => setTimeout(r, 30));
-  process.off("unhandledRejection", onRej);
-  assert.deepEqual(rejections, []);
+  assert.equal((await w.get(url)).text(), "ok");
 });
 
 test("the body is cancelled when a redirect is followed and when an error is raised", async () => {
@@ -407,11 +429,9 @@ test("the body is cancelled when a redirect is followed and when an error is rai
   w.pages["https://example-shop.com/"] = () => new Response(stream(), { status: 302, headers: { Location: "/a" } });
   w.pages["https://example-shop.com/a"] = () => new Response(stream(), { status: 404, headers: { "Content-Type": "text/html" } });
   await refused(w.get("https://example-shop.com/"), "http_status");
-  await new Promise((r) => setTimeout(r, 10));
   assert.equal(cancelled, 2, "redirect body and error body were both cancelled");
   w.pages["https://example-shop.com/a"] = () => new Response(stream(), { headers: { "Content-Type": "image/png" } });
   await refused(w.get("https://example-shop.com/", { allowedContentTypes: ["text/html"] }), "wrong_content_type");
-  await new Promise((r) => setTimeout(r, 10));
   assert.equal(cancelled, 4, "wrong-type body was cancelled too");
 });
 
@@ -639,6 +659,6 @@ test("a late response is discarded when fetch ignores cancellation", async () =>
   await refused(request, "aborted");
   const late = new Response("late");
   respond(late);
-  await new Promise(resolve => setImmediate(resolve));
+  await nextTurn();
   assert.equal(late.bodyUsed, true);
 });

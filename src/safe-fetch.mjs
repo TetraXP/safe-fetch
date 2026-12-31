@@ -241,7 +241,13 @@ function classify(e, signal) {
   return new SafeFetchError("network");
 }
 
-const discard = (res) => { try { Promise.resolve(res.body?.cancel()).catch(() => {}); } catch { /* already closed */ } };
+async function discard(response) {
+  try {
+    await response.body?.cancel();
+  } catch {
+    // A locked body or failed cancellation must not mask the request error.
+  }
+}
 
 // Restrict server-supplied text in error messages to a short media type.
 function shownType(contentType) {
@@ -258,33 +264,31 @@ function typeAllowed(contentType, allowed) {
 }
 
 async function readCapped(res, max, signal) {
+  if (!res.body) return { bytes: new Uint8Array(), truncated: false };
+  const reader = res.body.getReader();
   const chunks = [];
   let total = 0;
-  let truncated = false;
-  if (res.body) {
-    const reader = res.body.getReader();
-    try {
-      for (;;) {
-        const { done, value } = await raceAbort(() => reader.read(), signal);
-        if (done) break;
-        chunks.push(value);
-        total += value.byteLength;
-        // At exactly max bytes, read again to distinguish EOF from truncation.
-        if (total > max) { truncated = true; break; }
-      }
-    } finally {
-      reader.cancel().catch(() => {});
+  try {
+    for (;;) {
+      const { done, value } = await raceAbort(() => reader.read(), signal);
+      if (done) break;
+      if (!value.byteLength) continue;
+      const remaining = max - total;
+      chunks.push(value.byteLength > remaining ? value.subarray(0, remaining) : value);
+      total += value.byteLength;
+      // At exactly max bytes, read again to distinguish EOF from truncation.
+      if (total > max) break;
     }
+  } finally {
+    reader.cancel().catch(() => {});
   }
-  const out = new Uint8Array(Math.min(total, max));
-  let at = 0;
-  for (const c of chunks) {
-    const room = out.length - at;
-    if (room <= 0) break;
-    out.set(c.byteLength > room ? c.subarray(0, room) : c, at);
-    at += Math.min(c.byteLength, room);
+  const bytes = new Uint8Array(Math.min(total, max));
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
   }
-  return { bytes: out, truncated };
+  return { bytes, truncated: total > max };
 }
 
 const REDIRECTS = new Set([301, 302, 303, 307, 308]);
@@ -351,13 +355,29 @@ function readOptions(o = {}) {
   return { maxRedirects, maxBytes, timeoutMs, maxUrlLength, allowed, blockHosts, headers: toHeaders(o.headers), dohUrl, signal: s ?? undefined, resolver: o.resolver, fetch: o.fetch };
 }
 
+function redirectTarget(response, current, hop, { maxRedirects, blockHosts }) {
+  discard(response);
+  const location = response.headers.get("Location");
+  if (!location) throw new SafeFetchError("bad_redirect", "no Location header");
+  if (hop >= maxRedirects) throw new SafeFetchError("too_many_redirects");
+  let next;
+  try {
+    next = new URL(location, current);
+  } catch {
+    throw new SafeFetchError("bad_redirect", "unparseable Location");
+  }
+  const reason = checkUrl(next, blockHosts);
+  if (reason) throw new SafeFetchError(reason === "blocked_host" ? "blocked_host" : "bad_redirect", reason);
+  next.hash = "";
+  return next;
+}
+
 // One deadline covers resolution, HTTP hops and body reads. DNS checks are scoped to this call.
 export async function safeFetch(input, options) {
   const opt = readOptions(options);
-  const { maxRedirects, maxBytes, timeoutMs, blockHosts, allowed } = opt;
+  const { maxBytes, timeoutMs, blockHosts, allowed, headers } = opt;
   const doFetch = opt.fetch ?? globalThis.fetch;
   const resolve = opt.resolver ?? dohResolver({ dohUrl: opt.dohUrl, fetch: doFetch });
-  const headers = opt.headers;
 
   const start = parseUrl(input, { blockHosts, maxUrlLength: opt.maxUrlLength });
   const dl = deadline(opt.signal, timeoutMs);
@@ -366,8 +386,6 @@ export async function safeFetch(input, options) {
   try {
     let cur = start;
     for (let hop = 0; ; hop++) {
-      const reason = checkUrl(cur, blockHosts);
-      if (reason) throw new SafeFetchError(reason === "blocked_host" ? "blocked_host" : "bad_redirect", reason);
       const host = cur.hostname.replace(/\.$/, "");
       if (!checkedHosts.has(host)) {
         let ips;
@@ -383,14 +401,12 @@ export async function safeFetch(input, options) {
       }
       const res = await raceAbort(() => request(doFetch, cur.href, { method: "GET", redirect: "manual", headers: { ...headers }, signal }), signal);
       if (REDIRECTS.has(res.status)) {
-        discard(res);
-        const loc = res.headers.get("Location");
-        if (!loc) throw new SafeFetchError("bad_redirect", "no Location header");
-        if (hop >= maxRedirects) throw new SafeFetchError("too_many_redirects");
-        let next;
-        try { next = new URL(loc, cur); } catch { throw new SafeFetchError("bad_redirect", "unparseable Location"); }
-        next.hash = "";
-        if (next.origin !== cur.origin) for (const k of Object.keys(headers)) if (SENSITIVE.includes(k.toLowerCase())) delete headers[k];
+        const next = redirectTarget(res, cur, hop, opt);
+        if (next.origin !== cur.origin) {
+          for (const key of Object.keys(headers)) {
+            if (SENSITIVE.includes(key.toLowerCase())) delete headers[key];
+          }
+        }
         cur = next;
         continue;
       }
