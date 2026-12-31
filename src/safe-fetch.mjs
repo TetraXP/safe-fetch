@@ -9,17 +9,17 @@ export const defaults = Object.freeze({
 
 const MESSAGES = {
   invalid_url: "That address cannot be fetched: use a plain http or https address with a public site name.",
-  blocked_host: "That site name is on the refused list: use a public site name instead.",
-  dns_failed: "The site name did not resolve: check the spelling, or try again in a moment.",
-  private_address: "That name points at a private or internal address, so it was not fetched.",
-  too_many_redirects: "The site redirected too many times: open it in a browser to find the real address.",
-  bad_redirect: "The site redirected to an address that cannot be fetched.",
-  http_status: "The site answered with an error status: check the address, or try again later.",
-  wrong_content_type: "The site sent a kind of file that is not allowed here.",
-  timeout: "The site took too long to answer: try again, or raise timeoutMs.",
+  blocked_host: "The hostname is blocked.",
+  dns_failed: "DNS lookup failed.",
+  private_address: "The hostname resolved to a blocked IP address.",
+  too_many_redirects: "The request exceeded maxRedirects.",
+  bad_redirect: "The redirect target is missing or invalid.",
+  http_status: "Unexpected HTTP status.",
+  wrong_content_type: "The response Content-Type is missing or not allowed.",
+  timeout: "The request exceeded timeoutMs.",
   aborted: "The request was cancelled.",
-  network: "Could not connect to the site: check the address, or try again later.",
-  bad_option: "An option has a value that is not allowed.",
+  network: "Network request failed.",
+  bad_option: "Invalid request option.",
 };
 
 export class SafeFetchError extends Error {
@@ -52,7 +52,7 @@ export function normalizeBlockHosts(list) {
   return list.map((entry) => {
     const bad = () => badOption("blockHosts", "each entry must be a site name such as \"corp-tools.io\"");
     if (typeof entry !== "string") throw bad();
-    let t = entry.trim().replace(/^\*\./, "").replace(/^\./, "");
+    const t = entry.trim().replace(/^\*\./, "").replace(/^\./, "");
     if (!t) throw bad();
     let u;
     try { u = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(t) ? t : `http://${t}`); } catch { throw bad(); }
@@ -177,7 +177,7 @@ export function dohResolver({ dohUrl = defaults.dohUrl, fetch: f = globalThis.fe
         if (signal?.aborted) throw e;
         throw new SafeFetchError("dns_failed", "resolver");
       }
-      if (!r.ok) throw new SafeFetchError("dns_failed", "resolver");
+      if (!r.ok) { discard(r); throw new SafeFetchError("dns_failed", "resolver"); }
       let j;
       try { j = await r.json(); } catch { throw new SafeFetchError("dns_failed", "resolver"); }
       // Accept NOERROR (0) and NXDOMAIN (3). A truncated answer could omit a blocked address.
@@ -205,12 +205,15 @@ function deadline(parent, ms) {
 }
 
 // Custom resolvers and fetch implementations may ignore the abort signal.
-function raceAbort(promise, signal) {
+function raceAbort(start, signal) {
   if (signal.aborted) return Promise.reject(signal.reason);
   return new Promise((resolve, reject) => {
     const onAbort = () => reject(signal.reason);
     signal.addEventListener("abort", onAbort, { once: true });
-    promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+    Promise.resolve().then(() => {
+      signal.throwIfAborted();
+      return start();
+    }).then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
   });
 }
 
@@ -234,10 +237,7 @@ function typeAllowed(contentType, allowed) {
   if (!allowed) return true;
   const type = (contentType || "").split(";")[0].trim().toLowerCase();
   if (!type) return false;
-  return allowed.some((a) => {
-    const t = String(a).trim().toLowerCase();
-    return t === "*/*" || (t.endsWith("/*") ? type.startsWith(t.slice(0, -1)) : type === t);
-  });
+  return allowed.some((t) => t === "*/*" || (t.endsWith("/*") ? type.startsWith(t.slice(0, -1)) : type === t));
 }
 
 async function readCapped(res, max, signal) {
@@ -248,7 +248,7 @@ async function readCapped(res, max, signal) {
     const reader = res.body.getReader();
     try {
       for (;;) {
-        const { done, value } = await raceAbort(reader.read(), signal);
+        const { done, value } = await raceAbort(() => reader.read(), signal);
         if (done) break;
         chunks.push(value);
         total += value.byteLength;
@@ -298,10 +298,8 @@ function toHeaders(h) {
 
 const isCount = (n, min, max) => Number.isSafeInteger(n) && n >= min && n <= max;
 
-function readOptions(options) {
-  if (options === undefined) options = {};
-  if (options === null || typeof options !== "object" || Array.isArray(options)) throw badOption("options", "pass an object, such as { maxBytes: 100000 }");
-  const o = options;
+function readOptions(o = {}) {
+  if (o === null || typeof o !== "object" || Array.isArray(o)) throw badOption("options", "pass an object, such as { maxBytes: 100000 }");
   const pick = (name, fallback) => (o[name] === undefined ? fallback : o[name]);
   const maxRedirects = pick("maxRedirects", defaults.maxRedirects);
   if (!isCount(maxRedirects, 0, 20)) throw badOption("maxRedirects", "use a whole number from 0 to 20");
@@ -326,8 +324,8 @@ function readOptions(options) {
   const blockHosts = normalizeBlockHosts(o.blockHosts);
   for (const name of ["resolver", "fetch"]) if (o[name] !== undefined && typeof o[name] !== "function") throw badOption(name, "give a function");
   const s = o.signal;
-  if (s !== undefined && s !== null && (typeof s.aborted !== "boolean" || typeof s.addEventListener !== "function")) throw badOption("signal", "give an AbortSignal");
-  let dohUrl = o.dohUrl;
+  if (s !== undefined && s !== null && (typeof s.aborted !== "boolean" || typeof s.addEventListener !== "function" || typeof s.removeEventListener !== "function")) throw badOption("signal", "give an AbortSignal");
+  const dohUrl = o.dohUrl;
   if (dohUrl !== undefined) {
     let ok = typeof dohUrl === "string";
     if (ok) { try { ok = /^https?:$/.test(new URL(dohUrl).protocol); } catch { ok = false; } }
@@ -347,25 +345,26 @@ export async function safeFetch(input, options) {
   const start = parseUrl(input, { blockHosts, maxUrlLength: opt.maxUrlLength });
   const dl = deadline(opt.signal, timeoutMs);
   const { signal } = dl;
-  const memo = new Map();
+  const checkedHosts = new Set();
   try {
     let cur = start;
     for (let hop = 0; ; hop++) {
       const reason = checkUrl(cur, blockHosts);
       if (reason) throw new SafeFetchError(reason === "blocked_host" ? "blocked_host" : "bad_redirect", reason);
       const host = cur.hostname.replace(/\.$/, "");
-      if (!memo.has(host)) {
-        memo.set(host, raceAbort(Promise.resolve().then(() => resolve(host, { signal })), signal).catch((e) => {
-          // Preserve timeout and cancellation errors across resolver failures.
+      if (!checkedHosts.has(host)) {
+        let ips;
+        try {
+          ips = await raceAbort(() => resolve(host, { signal }), signal);
+        } catch (e) {
           if (e instanceof SafeFetchError || signal.aborted) throw e;
           throw new SafeFetchError("dns_failed", "resolver");
-        }).then((ips) => {
-          if (!Array.isArray(ips) || !ips.length) throw new SafeFetchError("dns_failed", "no addresses");
-          if (ips.some(isBlockedIp)) throw new SafeFetchError("private_address");
-        }));
+        }
+        if (!Array.isArray(ips) || !ips.length) throw new SafeFetchError("dns_failed", "no addresses");
+        if (ips.some(isBlockedIp)) throw new SafeFetchError("private_address");
+        checkedHosts.add(host);
       }
-      await memo.get(host);
-      const res = await raceAbort(doFetch(cur.href, { method: "GET", redirect: "manual", headers: { ...headers }, signal }), signal);
+      const res = await raceAbort(() => doFetch(cur.href, { method: "GET", redirect: "manual", headers: { ...headers }, signal }), signal);
       if (REDIRECTS.has(res.status)) {
         discard(res);
         const loc = res.headers.get("Location");

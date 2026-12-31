@@ -590,3 +590,18 @@ test("allowedContentTypes: */* and type/* entries work; a missing type is still 
   w.pages["https://example-shop.com/"] = () => new Response(new Blob(["x"]).stream());
   await refused(w.get("https://example-shop.com/", { allowedContentTypes: ["*/*"] }), "wrong_content_type");
 });
+
+test("an already cancelled request starts neither DNS nor HTTP", async () => {
+  const w = world();
+  await refused(w.get("https://example-shop.com/", { signal: AbortSignal.abort() }), "aborted");
+  assert.deepEqual(w.lookups, []);
+  assert.deepEqual(w.calls, []);
+});
+
+test("a signal without listener cleanup is rejected before any lookup", async () => {
+  const w = world();
+  await refused(w.get("https://example-shop.com/", {
+    signal: { aborted: false, addEventListener() {} },
+  }), "bad_option");
+  assert.deepEqual(w.lookups, []);
+});
